@@ -16,6 +16,7 @@ import pandas as pd
 PDF_PATH = "kemenag.pdf"
 DB_PATH = "skd.db"
 
+
 # ============================================================
 # WARNA TERMINAL
 # ============================================================
@@ -54,7 +55,7 @@ def error(teks):
 
 
 # ============================================================
-# NORMALISASI PENDIDIKAN
+# NORMALISASI
 # ============================================================
 
 ALIAS = {
@@ -70,21 +71,14 @@ ALIAS = {
 def norm(s: str) -> str:
     if not s:
         return ""
-
-    s = unicodedata.normalize(
-        "NFKD", str(s)
-    ).encode("ascii", "ignore").decode()
-
+    s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode()
     s = s.lower()
-
     s = re.sub(r"\bs[\-\.\s]?1\b", "s1", s)
     s = re.sub(r"[^a-z0-9\s]", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
-
     for k, v in ALIAS.items():
         if k in s:
             s = s.replace(k, v)
-
     return s
 
 
@@ -112,16 +106,64 @@ def tampilkan_banner():
 
 
 # ============================================================
-# PARSE HEADER PDF (DIPERBAIKI UNTUK HEADER MULTI-BARIS)
+# PARSE HEADER PDF
 # ============================================================
+
+def parse_syarat_pendidikan(lines):
+
+    start = None
+    for i, ln in enumerate(lines[:40]):
+        if re.match(r"^Pendidikan\b", ln, re.I):
+            start = i
+            break
+
+    if start is None:
+        return None
+
+    m = re.match(r"^Pendidikan\s*:?\s*(.*)$", lines[start], re.I)
+    parts = []
+    if m and m.group(1).strip():
+        parts.append(m.group(1).strip())
+
+    stop_labels = (
+        r"^(Halaman|No\b|Jabatan\s*Formasi|"
+        r"Lokasi\s*Formasi|Instansi|Jenis\s*Formasi)\b"
+    )
+
+    for nxt in lines[start + 1:start + 30]:
+        if re.match(stop_labels, nxt, re.I):
+            break
+        if re.fullmatch(r"\d+", nxt):
+            break
+        if re.fullmatch(r"[:;\-–—.,\s]*", nxt):
+            continue
+        if not nxt.strip():
+            break
+        parts.append(nxt)
+
+    if not parts:
+        return None
+
+    return " ".join(parts)
+
+
+def split_syarat(text):
+    if not text:
+        return []
+    parts = text.split("/")
+    result = []
+    for p in parts:
+        p = p.strip()
+        p = re.sub(r"^\(\d+\)\s*", "", p).strip()
+        p = re.sub(r"\s+", " ", p)
+        if p and len(p) > 3:
+            result.append(p)
+    return result
+
 
 def parse_header(text, state):
 
-    lines = [
-        ln.strip()
-        for ln in text.splitlines()
-        if ln.strip()
-    ]
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
 
     label_re = (
         r"^(Instansi|Jabatan\s*Formasi|Lokasi\s*Formasi|"
@@ -152,17 +194,14 @@ def parse_header(text, state):
 
                 if re.match(label_re, nxt, re.I):
                     break
-
                 if nxt in (":", "-", "–", "—"):
                     continue
-
                 if not skip_code and (
                     re.fullmatch(r"\d+", nxt)
                     or re.fullmatch(r"JF\d+", nxt, re.I)
                 ):
                     skip_code = True
                     continue
-
                 if re.fullmatch(r"\d+", nxt):
                     break
 
@@ -179,12 +218,14 @@ def parse_header(text, state):
 
     if inst:
         state["instansi"] = inst
-
     if lok:
         state["lokasi"] = lok
-
     if jab:
         state["jabatan"] = jab
+
+    syarat = parse_syarat_pendidikan(lines)
+    if syarat:
+        state["syarat_pendidikan"] = syarat
 
 
 # ============================================================
@@ -192,11 +233,7 @@ def parse_header(text, state):
 # ============================================================
 
 def bersih(x):
-    return (
-        re.sub(r"\s+", " ", str(x)).strip()
-        if x is not None
-        else ""
-    )
+    return re.sub(r"\s+", " ", str(x)).strip() if x is not None else ""
 
 
 # ============================================================
@@ -234,10 +271,7 @@ def ekstrak_baris(page):
             ):
                 continue
 
-            ada_nopes = any(
-                re.fullmatch(r"\d{15,20}", c)
-                for c in r
-            )
+            ada_nopes = any(re.fullmatch(r"\d{15,20}", c) for c in r)
 
             if ada_nopes:
 
@@ -290,38 +324,54 @@ def ekstrak_baris(page):
 
 
 # ============================================================
-# VALIDASI DATABASE
+# CEK KONDISI DATABASE
 # ============================================================
 
-def db_valid():
-
+def check_db():
     if not os.path.exists(DB_PATH):
-        return False
+        return "missing"
 
     try:
         con = sqlite3.connect(DB_PATH)
-        total = con.execute(
-            "SELECT COUNT(*) FROM peserta"
-        ).fetchone()[0]
+
+        try:
+            total = con.execute("SELECT COUNT(*) FROM peserta").fetchone()[0]
+        except sqlite3.OperationalError:
+            con.close()
+            return "missing"
 
         if total == 0:
             con.close()
-            return False
+            return "missing"
 
         non_empty = con.execute(
             "SELECT COUNT(*) FROM peserta "
             "WHERE TRIM(COALESCE(daerah_norm,'')) != ''"
         ).fetchone()[0]
 
+        if non_empty == 0:
+            con.close()
+            return "no_daerah"
+
+        try:
+            total_formasi = con.execute("SELECT COUNT(*) FROM formasi").fetchone()[0]
+        except sqlite3.OperationalError:
+            con.close()
+            return "no_formasi"
+
+        if total_formasi == 0:
+            con.close()
+            return "no_formasi"
+
         con.close()
-        return non_empty > 0
+        return "ok"
 
     except Exception:
-        return False
+        return "missing"
 
 
 # ============================================================
-# BUILD DATABASE
+# BUILD DATABASE (penuh)
 # ============================================================
 
 def build_db():
@@ -333,8 +383,11 @@ def build_db():
     con = sqlite3.connect(DB_PATH)
     cur = con.cursor()
 
+    cur.execute("DROP TABLE IF EXISTS peserta")
+    cur.execute("DROP TABLE IF EXISTS formasi")
+
     cur.execute("""
-        CREATE TABLE IF NOT EXISTS peserta (
+        CREATE TABLE peserta (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             instansi TEXT,
             lokasi TEXT,
@@ -354,17 +407,23 @@ def build_db():
         )
     """)
 
-    cur.execute("DELETE FROM peserta")
-
     cur.execute("""
-        CREATE INDEX IF NOT EXISTS idx_daerah
-        ON peserta(daerah_norm)
+        CREATE TABLE formasi (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            instansi TEXT,
+            lokasi TEXT,
+            jabatan TEXT,
+            syarat_pendidikan TEXT,
+            syarat_list TEXT,
+            syarat_norm TEXT,
+            UNIQUE(instansi, lokasi, jabatan)
+        )
     """)
 
-    cur.execute("""
-        CREATE INDEX IF NOT EXISTS idx_pend
-        ON peserta(pend_norm)
-    """)
+    cur.execute("CREATE INDEX idx_peserta_daerah ON peserta(daerah_norm)")
+    cur.execute("CREATE INDEX idx_peserta_pend ON peserta(pend_norm)")
+    cur.execute("CREATE INDEX idx_peserta_formasi ON peserta(instansi, lokasi, jabatan)")
+    cur.execute("CREATE INDEX idx_formasi_jabatan ON formasi(jabatan)")
 
     try:
 
@@ -376,15 +435,43 @@ def build_db():
         state = {
             "instansi": "",
             "lokasi": "",
-            "jabatan": ""
+            "jabatan": "",
+            "syarat_pendidikan": ""
         }
 
         batch = []
+        last_formasi_key = None
 
         for i, page in enumerate(doc):
 
             text = page.get_text("text")
             parse_header(text, state)
+
+            current_key = (state["instansi"], state["lokasi"], state["jabatan"])
+
+            if current_key != last_formasi_key and state["syarat_pendidikan"]:
+
+                syarat_list = split_syarat(state["syarat_pendidikan"])
+
+                if syarat_list:
+                    syarat_str = " | ".join(syarat_list)
+                    syarat_norm = "\n".join(norm(s) for s in syarat_list)
+
+                    cur.execute("""
+                        INSERT OR REPLACE INTO formasi
+                        (instansi, lokasi, jabatan,
+                         syarat_pendidikan, syarat_list, syarat_norm)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (
+                        state["instansi"],
+                        state["lokasi"],
+                        state["jabatan"],
+                        state["syarat_pendidikan"],
+                        syarat_str,
+                        syarat_norm
+                    ))
+
+                last_formasi_key = current_key
 
             for b in ekstrak_baris(page):
 
@@ -413,7 +500,6 @@ def build_db():
                 ))
 
             if len(batch) >= 1000:
-
                 cur.executemany("""
                     INSERT INTO peserta (
                         instansi, lokasi, jabatan, no,
@@ -423,20 +509,15 @@ def build_db():
                     )
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, batch)
-
                 con.commit()
                 batch.clear()
 
             if i % 20 == 0 or i == total_hal - 1:
-
                 persen = (i + 1) / total_hal * 100
-
                 print(
                     f"\r{C.GREEN}Memproses PDF: "
-                    f"{i+1}/{total_hal} "
-                    f"({persen:.1f}%){C.RESET}",
-                    end="",
-                    flush=True
+                    f"{i+1}/{total_hal} ({persen:.1f}%){C.RESET}",
+                    end="", flush=True
                 )
 
         if batch:
@@ -454,23 +535,147 @@ def build_db():
         cur.execute("SELECT COUNT(*) FROM peserta")
         jumlah = cur.fetchone()[0]
 
+        cur.execute("SELECT COUNT(*) FROM formasi")
+        jumlah_formasi = cur.fetchone()[0]
+
         print()
-        sukses(f"Database selesai! Total peserta: {jumlah}")
+        sukses(f"Database selesai! Total peserta: {jumlah}, formasi: {jumlah_formasi}")
 
         doc.close()
 
     except Exception as e:
-
         con.rollback()
         error(f"Gagal membangun database: {e}")
 
     finally:
-
         con.close()
 
 
 # ============================================================
-# PENCARIAN PESERTA (OPTIMIZED + FUZZY)
+# MIGRASI CEPAT: hanya tambah tabel `formasi`
+# ============================================================
+
+def migrate_formasi_only():
+
+    if not os.path.exists(PDF_PATH):
+        error(f"File PDF tidak ditemukan: {PDF_PATH}")
+        return
+
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+
+    cur.execute("DROP TABLE IF EXISTS formasi")
+
+    cur.execute("""
+        CREATE TABLE formasi (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            instansi TEXT,
+            lokasi TEXT,
+            jabatan TEXT,
+            syarat_pendidikan TEXT,
+            syarat_list TEXT,
+            syarat_norm TEXT,
+            UNIQUE(instansi, lokasi, jabatan)
+        )
+    """)
+
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_peserta_formasi ON peserta(instansi, lokasi, jabatan)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_formasi_jabatan ON formasi(jabatan)")
+
+    try:
+        doc = fitz.open(PDF_PATH)
+        total_hal = len(doc)
+
+        print(f"\n{C.CYAN}Memindai {total_hal} halaman untuk syarat pendidikan (mode cepat)...{C.RESET}")
+
+        state = {
+            "instansi": "",
+            "lokasi": "",
+            "jabatan": "",
+            "syarat_pendidikan": ""
+        }
+
+        last_key = None
+
+        for i, page in enumerate(doc):
+
+            text = page.get_text("text")
+            parse_header(text, state)
+
+            current_key = (state["instansi"], state["lokasi"], state["jabatan"])
+
+            if current_key != last_key and state["syarat_pendidikan"]:
+
+                syarat_list = split_syarat(state["syarat_pendidikan"])
+
+                if syarat_list:
+                    syarat_str = " | ".join(syarat_list)
+                    syarat_norm = "\n".join(norm(s) for s in syarat_list)
+
+                    cur.execute("""
+                        INSERT OR REPLACE INTO formasi
+                        (instansi, lokasi, jabatan,
+                         syarat_pendidikan, syarat_list, syarat_norm)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (
+                        state["instansi"],
+                        state["lokasi"],
+                        state["jabatan"],
+                        state["syarat_pendidikan"],
+                        syarat_str,
+                        syarat_norm
+                    ))
+
+                last_key = current_key
+
+            if i % 500 == 0 or i == total_hal - 1:
+                persen = (i + 1) / total_hal * 100
+                print(
+                    f"\r{C.GREEN}Scan header: {i+1}/{total_hal} ({persen:.1f}%){C.RESET}",
+                    end="", flush=True
+                )
+
+        con.commit()
+        doc.close()
+
+        cur.execute("SELECT COUNT(*) FROM formasi")
+        total_formasi = cur.fetchone()[0]
+
+        print()
+        sukses(f"Tabel formasi selesai. Total formasi: {total_formasi}")
+
+    except Exception as e:
+        con.rollback()
+        error(f"Gagal migrasi formasi: {e}")
+
+    finally:
+        con.close()
+
+
+# ============================================================
+# CEK KECOCOKAN SYARAT PENDIDIKAN
+# ============================================================
+
+def is_syarat_terpenuhi(user_pend_norm, syarat_norm):
+
+    if not syarat_norm or not user_pend_norm:
+        return False
+
+    syarat_items = [s.strip() for s in str(syarat_norm).split("\n") if s.strip()]
+
+    for s in syarat_items:
+        if user_pend_norm in s or s in user_pend_norm:
+            return True
+        if fuzz.partial_ratio(user_pend_norm, s) >= 90:
+            return True
+        if fuzz.token_set_ratio(user_pend_norm, s) >= 85:
+            return True
+
+    return False
+
+
+# ============================================================
+# PENCARIAN PESERTA (fallback)
 # ============================================================
 
 def cari(daerah, pendidikan, threshold=80):
@@ -482,28 +687,24 @@ def cari(daerah, pendidikan, threshold=80):
         warning("Daerah dan pendidikan wajib diisi.")
         return pd.DataFrame()
 
-    # Ambil token daerah terpanjang untuk pre-filter SQL
     tokens = [t for t in d_norm.split() if len(t) >= 3]
     token = max(tokens, key=len) if tokens else ""
 
     con = sqlite3.connect(DB_PATH)
 
     try:
-
         if token:
-            sql = """
+            df = pd.read_sql_query("""
                 SELECT instansi, lokasi, jabatan, no,
                 no_peserta, nama, pendidikan, tahun,
                 twk, tiu, tkp, total, ket,
                 daerah_norm, pend_norm
                 FROM peserta
                 WHERE daerah_norm LIKE ?
-            """
-            df = pd.read_sql_query(sql, con, params=[f"%{token}%"])
+            """, con, params=[f"%{token}%"])
         else:
             df = pd.DataFrame()
 
-        # fallback kalau SQL tidak menemukan apa pun
         if df.empty:
             df = pd.read_sql_query("""
                 SELECT instansi, lokasi, jabatan, no,
@@ -548,16 +749,8 @@ def cari(daerah, pendidikan, threshold=80):
     )
 
     res = df.loc[mask_d & mask_p].copy()
-
-    res["Total_num"] = pd.to_numeric(
-        res["total"],
-        errors="coerce"
-    )
-
-    res = res.sort_values(
-        ["jabatan", "lokasi", "Total_num"],
-        ascending=[True, True, False]
-    )
+    res["Total_num"] = pd.to_numeric(res["total"], errors="coerce")
+    res = res.sort_values(["jabatan", "lokasi", "Total_num"], ascending=[True, True, False])
 
     res = res.rename(columns={
         "instansi": "Instansi",
@@ -577,7 +770,150 @@ def cari(daerah, pendidikan, threshold=80):
 
 
 # ============================================================
-# UTIL POTONG TEKS TABEL
+# PENCARIAN FORMASI
+# ============================================================
+
+def cari_formasi(daerah=None, keyword_formasi=None, threshold=80):
+
+    con = sqlite3.connect(DB_PATH)
+
+    try:
+        df = pd.read_sql_query("SELECT * FROM formasi", con)
+    finally:
+        con.close()
+
+    if df.empty:
+        return df
+
+    if daerah:
+        d_norm = norm(daerah)
+
+        def match_d(row):
+            inst_n = norm(row["instansi"])
+            lok_n = norm(row["lokasi"])
+            return (
+                d_norm in inst_n
+                or d_norm in lok_n
+                or fuzz.partial_ratio(d_norm, inst_n) >= threshold
+                or fuzz.partial_ratio(d_norm, lok_n) >= threshold
+            )
+
+        df = df[df.apply(match_d, axis=1)]
+
+    if keyword_formasi:
+        f_norm = norm(keyword_formasi)
+
+        def match_f(jabatan):
+            j_norm = norm(jabatan)
+            return (
+                f_norm in j_norm
+                or fuzz.token_set_ratio(f_norm, j_norm) >= 75
+            )
+
+        df = df[df["jabatan"].apply(match_f)]
+
+    return df.reset_index(drop=True)
+
+
+# ============================================================
+# AMBIL PESERTA DARI DAFTAR FORMASI
+# ============================================================
+
+def cari_peserta_by_formasi(df_formasi):
+
+    if df_formasi.empty:
+        return pd.DataFrame()
+
+    keys = df_formasi[["instansi", "lokasi", "jabatan"]].drop_duplicates().values.tolist()
+
+    if not keys:
+        return pd.DataFrame()
+
+    con = sqlite3.connect(DB_PATH)
+
+    try:
+        or_parts = []
+        params = []
+
+        for inst, lok, jab in keys:
+            or_parts.append("(instansi = ? AND lokasi = ? AND jabatan = ?)")
+            params.extend([inst, lok, jab])
+
+        sql = f"""
+            SELECT instansi, lokasi, jabatan, no,
+            no_peserta, nama, pendidikan, tahun,
+            twk, tiu, tkp, total, ket,
+            daerah_norm, pend_norm
+            FROM peserta
+            WHERE {" OR ".join(or_parts)}
+        """
+
+        df = pd.read_sql_query(sql, con, params=params)
+
+    finally:
+        con.close()
+
+    if df.empty:
+        return df
+
+    df["Total_num"] = pd.to_numeric(df["total"], errors="coerce")
+    df = df.sort_values(["jabatan", "Total_num"], ascending=[True, False])
+
+    df = df.rename(columns={
+        "instansi": "Instansi",
+        "lokasi": "Lokasi",
+        "jabatan": "Jabatan",
+        "nama": "Nama",
+        "pendidikan": "Pendidikan",
+        "twk": "TWK",
+        "tiu": "TIU",
+        "tkp": "TKP",
+        "total": "Total",
+        "ket": "Keterangan",
+        "no_peserta": "NoPeserta"
+    })
+
+    return df
+
+
+# ============================================================
+# STATISTIK PER FORMASI
+# ============================================================
+
+def get_formasi_stats(df_formasi):
+
+    df_peserta = cari_peserta_by_formasi(df_formasi)
+
+    if df_peserta.empty:
+        return pd.DataFrame()
+
+    for c in ["TWK", "TIU", "TKP", "Total"]:
+        df_peserta[c] = pd.to_numeric(df_peserta[c], errors="coerce")
+
+    df_peserta["lulus_pg"] = (
+        (df_peserta["TWK"] >= 65)
+        & (df_peserta["TIU"] >= 80)
+        & (df_peserta["TKP"] >= 166)
+        & (df_peserta["Total"] >= 311)
+    )
+
+    stats = df_peserta.groupby(["Instansi", "Lokasi", "Jabatan"]).agg(
+        jumlah=("Total", "size"),
+        lulus_pg=("lulus_pg", "sum"),
+        max_total=("Total", "max"),
+        min_total=("Total", "min"),
+    ).reset_index()
+
+    stats.columns = [
+        "instansi", "lokasi", "jabatan",
+        "jumlah", "lulus_pg", "max_total", "min_total"
+    ]
+
+    return stats
+
+
+# ============================================================
+# UTIL POTONG TEKS
 # ============================================================
 
 def potong(s, n):
@@ -586,7 +922,7 @@ def potong(s, n):
 
 
 # ============================================================
-# TAMPILKAN TABEL
+# TAMPILKAN TABEL PESERTA
 # ============================================================
 
 def tampilkan_tabel(df, max_rows=50):
@@ -595,9 +931,7 @@ def tampilkan_tabel(df, max_rows=50):
         error("Tidak ada peserta yang cocok.")
         return
 
-    print(
-        f"\n{C.CYAN}{C.BOLD}HASIL PENCARIAN PESERTA{C.RESET}"
-    )
+    print(f"\n{C.CYAN}{C.BOLD}HASIL PENCARIAN PESERTA{C.RESET}")
     print(C.GRAY + "━" * 110 + C.RESET)
 
     header = (
@@ -626,9 +960,119 @@ def tampilkan_tabel(df, max_rows=50):
     print(f"{C.GREEN}Total ditemukan: {len(df)} peserta{C.RESET}")
 
     if len(df) > max_rows:
-        warning(
-            f"Menampilkan {max_rows} dari {len(df)} peserta."
+        warning(f"Menampilkan {max_rows} dari {len(df)} peserta.")
+
+
+# ============================================================
+# TAMPILKAN FORMASI (Menu 1)
+# ============================================================
+
+def tampilkan_formasi(df_formasi, user_pendidikan=None, max_formasi=20):
+
+    print(f"\n{C.CYAN}{C.BOLD}FORMASI YANG COCOK{C.RESET}")
+    print(C.GRAY + "━" * 70 + C.RESET)
+
+    total = len(df_formasi)
+
+    print(f"{C.GREEN}{C.BOLD}Total formasi ditemukan: {total}{C.RESET}")
+    print(C.GRAY + "━" * 70 + C.RESET)
+
+    for idx, (_, row) in enumerate(df_formasi.head(max_formasi).iterrows(), 1):
+
+        print(
+            f"\n{C.BOLD}{C.CYAN}[FORMASI {idx}]{C.RESET} "
+            f"{C.YELLOW}{row['jabatan']}{C.RESET}"
         )
+        print(f"    Instansi : {row['instansi']}")
+        print(f"    Lokasi   : {row['lokasi']}")
+
+        syarat_list = (
+            row["syarat_list"].split(" | ")
+            if row.get("syarat_list")
+            else []
+        )
+
+        if syarat_list:
+            print(f"    Syarat Pendidikan:")
+            for s in syarat_list[:30]:
+                print(f"      • {s}")
+            if len(syarat_list) > 30:
+                print(f"      ... dan {len(syarat_list) - 30} lainnya")
+
+        status = row.get("Status", "")
+        if user_pendidikan and status:
+            warna = C.GREEN if status == "TERPENUHI" else C.RED
+            print(
+                f"    Status Pendidikan Anda ({user_pendidikan}): "
+                f"{warna}{status}{C.RESET}"
+            )
+
+    if total > max_formasi:
+        warning(f"Menampilkan {max_formasi} dari {total} formasi.")
+
+    print(C.GRAY + "━" * 70 + C.RESET)
+    print(f"{C.GREEN}{C.BOLD}Total formasi ditemukan: {total}{C.RESET}")
+
+
+# ============================================================
+# TAMPILKAN FORMASI LENGKAP (Menu 2)
+# ============================================================
+
+def tampilkan_formasi_lengkap(df_formasi, max_formasi=30):
+
+    print(f"\n{C.CYAN}{C.BOLD}HASIL LACAK FORMASI{C.RESET}")
+    print(C.GRAY + "━" * 70 + C.RESET)
+
+    total = len(df_formasi)
+
+    print(f"{C.GREEN}{C.BOLD}Total formasi ditemukan: {total}{C.RESET}")
+    print(C.GRAY + "━" * 70 + C.RESET)
+
+    for idx, (_, row) in enumerate(df_formasi.head(max_formasi).iterrows(), 1):
+
+        print(
+            f"\n{C.BOLD}{C.CYAN}[FORMASI {idx}]{C.RESET} "
+            f"{C.YELLOW}{row['jabatan']}{C.RESET}"
+        )
+        print(f"    Instansi : {row['instansi']}")
+        print(f"    Lokasi   : {row['lokasi']}")
+
+        syarat_list = (
+            row["syarat_list"].split(" | ")
+            if row.get("syarat_list")
+            else []
+        )
+
+        if syarat_list:
+            print(f"    Syarat Pendidikan:")
+            for s in syarat_list[:10]:
+                print(f"      • {s}")
+            if len(syarat_list) > 10:
+                print(f"      ... dan {len(syarat_list) - 10} lainnya")
+
+        jumlah = int(row.get("jumlah", 0) or 0)
+        lulus = int(row.get("lulus_pg", 0) or 0)
+        persen = (lulus / jumlah * 100) if jumlah else 0
+
+        print(
+            f"    Peserta  : {jumlah} "
+            f"(Lulus PG: {lulus} / {persen:.1f}%)"
+        )
+
+        mx = row.get("max_total")
+        mn = row.get("min_total")
+
+        if pd.notna(mx):
+            print(
+                f"    Total    : max {int(mx)}, "
+                f"min {int(mn) if pd.notna(mn) else '-'}"
+            )
+
+    if total > max_formasi:
+        warning(f"Menampilkan {max_formasi} dari {total} formasi.")
+
+    print(C.GRAY + "━" * 70 + C.RESET)
+    print(f"{C.GREEN}{C.BOLD}Total formasi ditemukan: {total}{C.RESET}")
 
 
 # ============================================================
@@ -774,29 +1218,17 @@ def analisis_peluang(
 
 
 # ============================================================
-# MODE INTERAKTIF
+# MENU 1: CARI PESERTA & ANALISIS SKD
 # ============================================================
 
-def mode_interaktif():
+def menu_cari_peserta():
 
-    clear()
-    tampilkan_banner()
-
-    if not db_valid():
-
-        warning("Database belum tersedia atau data daerah kosong.")
-
-        info("Membangun database dari PDF...")
-
-        build_db()
-
-        if not db_valid():
-            return
-
-        print()
+    print(f"\n{C.CYAN}{C.BOLD}MENU 1: CARI PESERTA & ANALISIS SKD{C.RESET}")
+    print(C.GRAY + "━" * 60 + C.RESET)
 
     daerah = input(f"{C.YELLOW}Daerah      : {C.RESET}").strip()
     pendidikan = input(f"{C.YELLOW}Pendidikan  : {C.RESET}").strip()
+    formasi = input(f"{C.YELLOW}Formasi     : {C.RESET}").strip()
 
     if not daerah or not pendidikan:
         warning("Daerah dan pendidikan wajib diisi.")
@@ -804,11 +1236,51 @@ def mode_interaktif():
 
     print(f"\n{C.CYAN}Memulai pencarian...{C.RESET}")
 
-    df = cari(daerah, pendidikan)
+    if formasi:
 
-    print(f"\n{C.GREEN}Ditemukan {len(df)} peserta.{C.RESET}")
+        df_formasi = cari_formasi(daerah, formasi)
 
-    tampilkan_tabel(df)
+        if df_formasi.empty:
+            error(f"Tidak ada formasi '{formasi}' di {daerah}.")
+            return
+
+        p_norm = norm(pendidikan)
+
+        df_formasi["Status"] = df_formasi["syarat_norm"].apply(
+            lambda x: "TERPENUHI"
+            if is_syarat_terpenuhi(p_norm, x)
+            else "TIDAK TERPENUHI"
+        )
+
+        print(
+            f"{C.GREEN}Ditemukan {len(df_formasi)} formasi cocok "
+            f"untuk keyword '{formasi}'.{C.RESET}"
+        )
+
+        tampilkan_formasi(df_formasi, pendidikan)
+
+        df_eligible = df_formasi[df_formasi["Status"] == "TERPENUHI"]
+
+        if df_eligible.empty:
+            error("Tidak ada formasi yang menerima pendidikan Anda.")
+            return
+
+        print(
+            f"\n{C.GREEN}{C.BOLD}Formasi yang bisa Anda lamar: "
+            f"{len(df_eligible)}{C.RESET}"
+        )
+
+        df_peserta = cari_peserta_by_formasi(df_eligible)
+
+    else:
+
+        info("Formasi kosong — mencari peserta berdasarkan daerah & pendidikan saja.")
+
+        df_peserta = cari(daerah, pendidikan)
+
+    print(f"\n{C.GREEN}Ditemukan {len(df_peserta)} peserta.{C.RESET}")
+
+    tampilkan_tabel(df_peserta)
 
     jawab = input(
         f"\n{C.YELLOW}Ingin analisis nilai SKD? (Y/N): {C.RESET}"
@@ -828,13 +1300,124 @@ def mode_interaktif():
             warning("Input skor harus berupa angka.")
             return
 
-        analisis_peluang(df, twk, tiu, tkp, kuota=kuota)
+        analisis_peluang(df_peserta, twk, tiu, tkp, kuota=kuota)
 
     else:
         info("Analisis nilai dilewati.")
 
-    print("\n" + C.CYAN + "━" * 60 + C.RESET)
-    sukses("LANOX SKD SYSTEM - SELESAI")
+
+# ============================================================
+# MENU 2: LACAK FORMASI PNS
+# ============================================================
+
+def menu_lacak_formasi():
+
+    print(f"\n{C.CYAN}{C.BOLD}MENU 2: LACAK FORMASI PNS{C.RESET}")
+    print(C.GRAY + "━" * 60 + C.RESET)
+
+    daerah = input(f"{C.YELLOW}Daerah (Enter untuk semua): {C.RESET}").strip()
+    pendidikan = input(f"{C.YELLOW}Pendidikan                : {C.RESET}").strip()
+
+    if not pendidikan:
+        warning("Pendidikan wajib diisi.")
+        return
+
+    print(
+        f"\n{C.CYAN}Mencari formasi yang menerima pendidikan '{pendidikan}'..."
+        f"{C.RESET}"
+    )
+
+    df_formasi = cari_formasi(daerah if daerah else None, None)
+
+    if df_formasi.empty:
+        error("Tidak ada formasi yang cocok.")
+        return
+
+    p_norm = norm(pendidikan)
+
+    mask = df_formasi["syarat_norm"].apply(
+        lambda x: is_syarat_terpenuhi(p_norm, x)
+    )
+
+    df_formasi = df_formasi[mask].reset_index(drop=True)
+
+    if df_formasi.empty:
+        error(f"Tidak ada formasi yang menerima pendidikan '{pendidikan}'.")
+        return
+
+    print(
+        f"\n{C.GREEN}Ditemukan {len(df_formasi)} formasi yang bisa dilamar "
+        f"dengan pendidikan '{pendidikan}'.{C.RESET}"
+    )
+
+    print(f"\n{C.CYAN}Menghitung statistik peserta...{C.RESET}")
+
+    stats = get_formasi_stats(df_formasi)
+
+    if not stats.empty:
+        df_formasi = df_formasi.merge(
+            stats, on=["instansi", "lokasi", "jabatan"], how="left"
+        )
+
+    if "jumlah" in df_formasi.columns:
+        df_formasi = df_formasi.sort_values(
+            "jumlah", ascending=False, na_position="last"
+        ).reset_index(drop=True)
+
+    tampilkan_formasi_lengkap(df_formasi)
+
+
+# ============================================================
+# MENU UTAMA
+# ============================================================
+
+def pilih_menu():
+
+    clear()
+    tampilkan_banner()
+
+    status = check_db()
+
+    if status == "missing":
+        warning("Database belum tersedia.")
+        info("Membangun database dari PDF (bisa lama)...")
+        build_db()
+
+    elif status == "no_daerah":
+        warning("Database lama tidak memiliki data daerah.")
+        info("Membangun ulang database dari PDF (bisa lama)...")
+        build_db()
+
+    elif status == "no_formasi":
+        warning("Database lama belum memiliki tabel syarat pendidikan.")
+        info("Memindai syarat pendidikan dari PDF (mode cepat)...")
+        migrate_formasi_only()
+
+    if check_db() != "ok":
+        error("Database tidak siap. Program dihentikan.")
+        return
+
+    while True:
+
+        print(f"\n{C.CYAN}{C.BOLD}PILIH MENU:{C.RESET}")
+        print(f"  {C.GREEN}[1]{C.RESET} Cari Peserta & Analisis SKD")
+        print(f"  {C.GREEN}[2]{C.RESET} Lacak Formasi PNS")
+        print(f"  {C.GRAY}[0]{C.RESET} Keluar")
+
+        pilihan = input(f"\n{C.YELLOW}Pilih menu: {C.RESET}").strip()
+
+        if pilihan == "1":
+            menu_cari_peserta()
+
+        elif pilihan == "2":
+            menu_lacak_formasi()
+
+        elif pilihan == "0":
+            sukses("Terima kasih telah menggunakan LANOX SKD System.")
+            break
+
+        else:
+            warning("Pilihan tidak valid.")
 
 
 # ============================================================
@@ -849,22 +1432,27 @@ if __name__ == "__main__":
             build_db()
             sys.exit()
 
+        if len(sys.argv) > 1 and sys.argv[1] == "migrate":
+            migrate_formasi_only()
+            sys.exit()
+
         if len(sys.argv) >= 4 and sys.argv[1] == "cari":
 
             daerah = sys.argv[2]
             pendidikan = sys.argv[3]
             rest = sys.argv[4:]
 
-            if not db_valid():
-                warning("Database belum tersedia atau data daerah kosong. Membangun dari PDF...")
-                build_db()
+            status = check_db()
 
-            print(f"\n{C.CYAN}PENCARIAN PESERTA{C.RESET}")
+            if status == "missing" or status == "no_daerah":
+                warning("Database belum siap. Membangun dari PDF...")
+                build_db()
+            elif status == "no_formasi":
+                warning("Memindai syarat pendidikan...")
+                migrate_formasi_only()
 
             df = cari(daerah, pendidikan)
-
             print(f"\nDitemukan {len(df)} peserta.")
-
             tampilkan_tabel(df)
 
             if len(rest) >= 3:
@@ -874,7 +1462,7 @@ if __name__ == "__main__":
 
             sys.exit()
 
-        mode_interaktif()
+        pilih_menu()
 
     except KeyboardInterrupt:
         print(f"\n\n{C.YELLOW}Program dihentikan pengguna.{C.RESET}")
